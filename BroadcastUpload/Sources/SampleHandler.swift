@@ -40,8 +40,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
     /// 软件渲染：扩展被后台调度时 GPU 上下文不可靠，软渲染更稳（**只给 JPEG 回退用**）
     private let ciContext = CIContext(options: [.useSoftwareRenderer: true])
     private let colorSpace = CGColorSpaceCreateDeviceRGB()
-    /// 缩放的硬件通道（VideoToolbox 像素搬运，比 CIImage 软渲染快一个量级）
-    private var transferSession: VTPixelTransferSession?
+    /// 缩放的硬件通道（VideoToolbox 像素搬运，比 CIImage 软渲染快一个量级）。
+    /// VTPixelTransferSession 从 iOS 16 起才有，低版本系统自动退回软渲染。
+    private var hardwareScalerBox: AnyObject?
     private let transferLock = NSLock()
     /// 长边上限：再大也只是徒增带宽和编码耗时
     private let maxEdge: CGFloat = 1440
@@ -274,24 +275,22 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private func makeScaledBuffer(_ source: CVPixelBuffer, width: Int, height: Int) -> CVPixelBuffer? {
         guard let buffer = makeTargetBuffer(width: width, height: height) else { return nil }
 
-        transferLock.lock()
-        if transferSession == nil {
-            var session: VTPixelTransferSession?
-            if VTPixelTransferSessionCreate(allocator: kCFAllocatorDefault,
-                                            pixelTransferSessionOut: &session) != noErr {
-                session = nil
-            }
-            transferSession = session
-        }
-        let session = transferSession
-        transferLock.unlock()
-
-        if let session,
-           VTPixelTransferSessionTransferImage(session, from: source, to: buffer) == noErr {
+        if #available(iOS 16.0, *), let scaler = hardwareScaler(),
+           scaler.scale(source, to: buffer) {
             return buffer
         }
-        // 硬缩放不可用：退回 CIImage 软渲染
+        // 硬缩放不可用（iOS 15 或建会话失败）：退回 CIImage 软渲染
         return makeScaledBufferCI(source, width: width, height: height)
+    }
+
+    @available(iOS 16.0, *)
+    private func hardwareScaler() -> HardwareScaler? {
+        transferLock.lock()
+        defer { transferLock.unlock() }
+        if let box = hardwareScalerBox as? HardwareScaler { return box }
+        let scaler = HardwareScaler()
+        hardwareScalerBox = scaler
+        return scaler
     }
 
     private func makeTargetBuffer(width: Int, height: Int) -> CVPixelBuffer? {
@@ -398,11 +397,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     private func invalidateTransferSession() {
         transferLock.lock()
-        let session = transferSession
-        transferSession = nil
+        let box = hardwareScalerBox
+        hardwareScalerBox = nil
         transferLock.unlock()
-        if let session {
-            VTPixelTransferSessionInvalidate(session)
+        if #available(iOS 16.0, *), let scaler = box as? HardwareScaler {
+            scaler.invalidate()
         }
     }
 
@@ -458,5 +457,43 @@ final class SampleHandler: RPBroadcastSampleHandler {
         case .right: return 270
         default: return 0
         }
+    }
+}
+
+/// VideoToolbox 像素搬运缩放（iOS 16+ 才有 VTPixelTransferSession）。
+///
+/// 比 CIImage 软渲染快一个数量级：整屏 2778×1284 缩到 1440 长边一帧只要几毫秒，
+/// 而 1.80 用 `ciContext.render` 软渲染一帧上百毫秒，扩展整条链路只有 6fps。
+@available(iOS 16.0, *)
+final class HardwareScaler {
+
+    private var session: VTPixelTransferSession?
+    private let lock = NSLock()
+
+    private func sessionLocked() -> VTPixelTransferSession? {
+        if let session { return session }
+        var created: VTPixelTransferSession?
+        if VTPixelTransferSessionCreate(allocator: kCFAllocatorDefault,
+                                        pixelTransferSessionOut: &created) != noErr {
+            created = nil
+        }
+        session = created
+        return created
+    }
+
+    func scale(_ source: CVPixelBuffer, to target: CVPixelBuffer) -> Bool {
+        lock.lock()
+        let s = sessionLocked()
+        lock.unlock()
+        guard let s else { return false }
+        return VTPixelTransferSessionTransferImage(s, from: source, to: target) == noErr
+    }
+
+    func invalidate() {
+        lock.lock()
+        let old = session
+        session = nil
+        lock.unlock()
+        if let old { VTPixelTransferSessionInvalidate(old) }
     }
 }
