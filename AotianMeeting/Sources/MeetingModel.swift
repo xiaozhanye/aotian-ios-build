@@ -938,12 +938,10 @@ final class MeetingModel: NSObject, ObservableObject {
             // 也就是「声明了 2 层 simulcast 却没说清编码」，服务端只能退到 VP8，
             // 结果安卓端只解出开头一秒画面就冻住（SDP/层协商对不上）。
             // 屏幕内容本来也不需要分层（要的就是那一份原分辨率），单层最稳。
-            var opts = VideoPublishOptions()
-            opts.encoding = VideoEncoding(maxBitrate: 2_800_000, maxFps: 20)
-            opts.simulcast = false
-            // H.264：iOS 上走 VideoToolbox 硬编（VP8 是软编，一边解码一边软编最容易掉帧），
-            // 安卓/网页/电脑端也都支持，不会再出现「服务端不认识 mime 就退回 VP8」的情况。
-            opts.videoCodec = .h264
+            let opts = VideoPublishOptions(
+                encoding: VideoEncoding(maxBitrate: 2_800_000, maxFps: 20),
+                simulcast: false
+            )
             let pub = try await room.localParticipant.publish(videoTrack: track, options: opts)
             guard pub.track != nil, !pub.sid.stringValue.isEmpty else {
                 NSLog("[AotianShare] 发布结果无效：track 缺失或 SID 为空")
