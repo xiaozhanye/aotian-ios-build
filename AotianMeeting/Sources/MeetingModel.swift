@@ -962,10 +962,21 @@ final class MeetingModel: NSObject, ObservableObject {
         shareWatch = Task { [weak self] in
             var last = receiver.frames
             var stalled = 0
+            // 每 15 秒把实际帧率打到诊断日志：1.80 真机只有 6fps（软渲染缩放的锅），
+            // 1.81 换成硬缩放后要靠这个数字确认真的上去了（目标 15~20fps）
+            var fpsBaseFrames = receiver.frames
+            var fpsBaseAt = Date()
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
                 guard let self else { return }
                 let now = receiver.frames
+                let span = Date().timeIntervalSince(fpsBaseAt)
+                if span >= 15 {
+                    let fps = Double(now - fpsBaseFrames) / span
+                    DiagLog.log("share_fps", String(format: "%.1ffps (%d 帧/%.1fs)", fps, now - fpsBaseFrames, span))
+                    fpsBaseFrames = now
+                    fpsBaseAt = Date()
+                }
                 if now == last {
                     stalled += 1
                     if stalled == 2 {
