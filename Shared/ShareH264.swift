@@ -326,9 +326,9 @@ final class ShareH264Decoder {
             session,
             sampleBuffer: sampleBuffer,
             flags: [],
-            frameOptions: [:],
+            frameOptions: [:] as CFDictionary,
             infoFlagsOut: nil,
-            outputHandler: { [weak self] status, _, imageBuffer in
+            outputHandler: { [weak self] status, _, imageBuffer, _, _ in
                 guard status == noErr, let imageBuffer else { return }
                 self?.onFrame?(imageBuffer)
             }
