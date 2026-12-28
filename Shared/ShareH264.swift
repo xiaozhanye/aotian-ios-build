@@ -322,15 +322,17 @@ final class ShareH264Decoder {
                                         sampleBufferOut: &sampleBuffer) == noErr,
               let sampleBuffer else { return }
 
-        let status = VTDecompressionSessionDecodeFrame(session,
-                                                       sampleBuffer: sampleBuffer,
-                                                       flags: [],
-                                                       frameOptions: [:],
-                                                       frameRefcon: nil,
-                                                       infoFlagsOut: nil) { [weak self] status, _, imageBuffer, _, _ in
-            guard status == noErr, let imageBuffer else { return }
-            self?.onFrame?(imageBuffer)
-        }
+        let status = VTDecompressionSessionDecodeFrame(
+            session,
+            sampleBuffer: sampleBuffer,
+            flags: [],
+            frameOptions: [:],
+            infoFlagsOut: nil,
+            outputHandler: { [weak self] status, _, imageBuffer in
+                guard status == noErr, let imageBuffer else { return }
+                self?.onFrame?(imageBuffer)
+            }
+        )
         if status != noErr {
             NSLog("[AotianShare] H.264 解码失败：%d", status)
         }
