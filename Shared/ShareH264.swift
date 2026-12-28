@@ -132,7 +132,7 @@ final class ShareH264Encoder {
             ] as CFDictionary,
             imageBufferAttributes: nil,
             compressedDataAllocator: nil,
-            outputCallback: nil,
+              outputCallback: nil,
             refcon: nil,
             compressionSessionOut: &created
         )
@@ -236,6 +236,19 @@ final class ShareH264Encoder {
 
 // MARK: - 解码（主 App 侧）
 
+/// 解码输出回调（C 函数指针，不能捕获上下文）
+private func aotianH264DecodeOutput(decompressionOutputRefCon: UnsafeMutableRawPointer?,
+                                    sourceFrameRefCon: UnsafeMutableRawPointer?,
+                                    status: OSStatus,
+                                    infoFlags: VTDecodeInfoFlags,
+                                    imageBuffer: CVImageBuffer?,
+                                    presentationTimeStamp: CMTime,
+                                    duration: CMTime) {
+    guard status == noErr, let imageBuffer, let refCon = decompressionOutputRefCon else { return }
+    let decoder = Unmanaged<ShareH264Decoder>.fromOpaque(refCon).takeUnretainedValue()
+    decoder.onFrame?(imageBuffer)
+}
+
 final class ShareH264Decoder {
 
     /// 解出一帧（在 VideoToolbox 回调线程上）
@@ -322,16 +335,14 @@ final class ShareH264Decoder {
                                         sampleBufferOut: &sampleBuffer) == noErr,
               let sampleBuffer else { return }
 
+        var decodeInfoFlags = VTDecodeInfoFlags()
         let status = VTDecompressionSessionDecodeFrame(
             session,
             sampleBuffer: sampleBuffer,
             flags: [],
             frameOptions: [:] as CFDictionary,
-            infoFlagsOut: nil,
-            outputHandler: { [weak self] status, _, imageBuffer, _, _ in
-                guard status == noErr, let imageBuffer else { return }
-                self?.onFrame?(imageBuffer)
-            }
+            frameRefcon: nil,
+            infoFlagsOut: &decodeInfoFlags
         )
         if status != noErr {
             NSLog("[AotianShare] H.264 解码失败：%d", status)
@@ -376,12 +387,16 @@ final class ShareH264Decoder {
             kCVPixelBufferIOSurfacePropertiesKey as String: [:] as CFDictionary,
         ]
 
+        var callbackRecord = VTDecompressionOutputCallbackRecord(
+            decompressionOutputCallback: aotianH264DecodeOutput,
+            decompressionOutputRefCon: Unmanaged.passUnretained(self).toOpaque()
+        )
         var sessionOut: VTDecompressionSession?
         let status = VTDecompressionSessionCreate(allocator: kCFAllocatorDefault,
                                                   formatDescription: created,
                                                   decoderSpecification: nil,
                                                   imageBufferAttributes: attributes as CFDictionary,
-                                                  outputCallback: nil,
+                                                  outputCallback: &callbackRecord,
                                                   decompressionSessionOut: &sessionOut)
         guard status == noErr, let sessionOut else {
             NSLog("[AotianShare] 建硬解会话失败：%d", status)
