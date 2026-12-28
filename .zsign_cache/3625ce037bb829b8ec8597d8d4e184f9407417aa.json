@@ -1,0 +1,55 @@
+{
+	"path": "/",
+	"root": "C:\\Users\\Administrator\\Doubao\\chats\\2026-12-06\\new-chat-1\\_tmp_ipa\\stage\\Payload\\AotianMeeting.app",
+	"bundle_id": "cn.gzyzwk.meeting",
+	"bundle_version": "79",
+	"bundle_executable": "AotianMeeting",
+	"sha1": "kaJzSc+Sc2fc/LMDJKunvWZBK+E=",
+	"sha256": "3Up+1jNMglml/tGUPHABQDsKcI+kpyvou5ZWwwiOcT4=",
+	"name": "宝付会议",
+	"folders": [
+		{
+			"bundle_id": "io.livekit.LiveKitWebRTC",
+			"bundle_version": "1.0",
+			"bundle_executable": "LiveKitWebRTC",
+			"sha1": "8DFJBQTV3Ca8DoGxSeUYFATi0zc=",
+			"sha256": "Jjr/IkZpIjoX/LQLytxDjqHKkfT3vWM0guwTS3pcFa8=",
+			"path": "Frameworks\\LiveKitWebRTC.framework"
+		},
+		{
+			"bundle_id": "com.cargo-swift.RustLiveKitFFI",
+			"bundle_version": "1",
+			"bundle_executable": "RustLiveKitFFI",
+			"sha1": "gH6XVJ9bsiUCbLzCYk+Fwj38MlA=",
+			"sha256": "dgJ8DfAZNS1ycTywbMebs+V490htgY0iCN0ZXRBiwsA=",
+			"path": "Frameworks\\RustLiveKitFFI.framework"
+		},
+		{
+			"bundle_id": "cn.gzyzwk.meeting.broadcast",
+			"bundle_version": "79",
+			"bundle_executable": "BroadcastUpload",
+			"sha1": "GDfvhwY865ZW3OK3ZOK5Gkkx/us=",
+			"sha256": "XbcmS83dRSNKVvt9YJtPYpvkjmIQxHWC6LQkGTBQdi4=",
+			"path": "PlugIns\\BroadcastUpload.appex"
+		}
+	],
+	"files": [
+		"AotianMeeting",
+		"Frameworks\\LiveKitWebRTC.framework\\LiveKitWebRTC",
+		"Frameworks\\RustLiveKitFFI.framework\\RustLiveKitFFI",
+		"PlugIns\\BroadcastUpload.appex\\BroadcastUpload"
+	],
+	"changed": [
+		"AotianMeeting",
+		"Frameworks\\LiveKitWebRTC.framework\\LiveKitWebRTC",
+		"Frameworks\\RustLiveKitFFI.framework\\RustLiveKitFFI",
+		"PlugIns\\BroadcastUpload.appex\\BroadcastUpload",
+		"Frameworks\\LiveKitWebRTC.framework/_CodeSignature/CodeResources",
+		"Frameworks\\LiveKitWebRTC.framework/LiveKitWebRTC",
+		"Frameworks\\RustLiveKitFFI.framework/_CodeSignature/CodeResources",
+		"Frameworks\\RustLiveKitFFI.framework/RustLiveKitFFI",
+		"PlugIns\\BroadcastUpload.appex/_CodeSignature/CodeResources",
+		"PlugIns\\BroadcastUpload.appex/BroadcastUpload",
+		"embedded.mobileprovision"
+	]
+}

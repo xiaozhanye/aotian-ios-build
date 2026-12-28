@@ -4,4 +4,3 @@ sideloadlydaemon.log
 build/
 DerivedData/
 build[0-9]*/
-.zsign_cache/
