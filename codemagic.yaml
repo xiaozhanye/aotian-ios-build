@@ -1,0 +1,50 @@
+workflows:
+  ios-unsigned:
+    name: aotian iOS 未签名包
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+      vars:
+        XCODE_PROJECT: "AotianMeeting.xcodeproj"
+    scripts:
+      - name: 环境自检
+        script: |
+          xcodebuild -version
+          sw_vers
+      - name: 安装 XcodeGen
+        script: |
+          brew install xcodegen || brew upgrade xcodegen
+          xcodegen --version
+      - name: 生成 Xcode 工程
+        script: xcodegen generate
+      - name: 解析依赖（LiveKit）
+        script: |
+          xcodebuild -resolvePackageDependencies \
+            -project "$XCODE_PROJECT" -scheme AotianMeeting
+      - name: 编译（不签名）
+        script: |
+          xcodebuild \
+            -project "$XCODE_PROJECT" \
+            -scheme AotianMeeting \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+      - name: 检查扩展是否嵌入并打包
+        script: |
+          APP=build/Build/Products/Release-iphoneos/AotianMeeting.app
+          ls -la "$APP/PlugIns" || true
+          if [ ! -d "$APP/PlugIns/BroadcastUpload.appex" ]; then
+            echo "BroadcastUpload.appex 没嵌进主 App"; exit 1
+          fi
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry AotianMeeting-unsigned.ipa Payload
+          ls -lh AotianMeeting-unsigned.ipa
+    artifacts:
+      - AotianMeeting-unsigned.ipa
