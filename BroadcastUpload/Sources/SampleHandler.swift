@@ -2,9 +2,11 @@ import Foundation
 import ReplayKit
 import CoreMedia
 import CoreImage
+import CoreVideo
 import CoreGraphics
 import ImageIO
 import Network
+import VideoToolbox
 
 /// ReplayKit「广播上传扩展」（NSExtensionPointIdentifier = com.apple.broadcast-services-upload）。
 ///
@@ -35,9 +37,12 @@ final class SampleHandler: RPBroadcastSampleHandler {
     /// 上一帧发出的时间戳（纳秒），做帧率上限用
     private var lastSentNs: Int64 = 0
 
-    /// 软件渲染：扩展被后台调度时 GPU 上下文不可靠，软渲染更稳
+    /// 软件渲染：扩展被后台调度时 GPU 上下文不可靠，软渲染更稳（**只给 JPEG 回退用**）
     private let ciContext = CIContext(options: [.useSoftwareRenderer: true])
     private let colorSpace = CGColorSpaceCreateDeviceRGB()
+    /// 缩放的硬件通道（VideoToolbox 像素搬运，比 CIImage 软渲染快一个量级）
+    private var transferSession: VTPixelTransferSession?
+    private let transferLock = NSLock()
     /// 长边上限：再大也只是徒增带宽和编码耗时
     private let maxEdge: CGFloat = 1440
     /// 帧率上限：系统喂 60fps 也只发这么多，省 CPU 也省带宽（与主 App 发布轨的 20fps 对齐）
@@ -187,14 +192,16 @@ final class SampleHandler: RPBroadcastSampleHandler {
         guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
         let rotation = Self.rotation(of: sampleBuffer)
-        let source = CIImage(cvPixelBuffer: imageBuffer)
-        let extent = source.extent
-        guard extent.width > 1, extent.height > 1 else { return }
+        // 尺寸直接问像素缓冲，不建 CIImage：以前每帧都建一次 CIImage 再软渲染缩放，
+        // 一帧要上百毫秒，整条链路只有 6fps（1.80 真机日志 27 秒才 169 帧就是这个原因）。
+        let srcW = CVPixelBufferGetWidth(imageBuffer)
+        let srcH = CVPixelBufferGetHeight(imageBuffer)
+        guard srcW > 1, srcH > 1 else { return }
 
-        let scale = min(1.0, maxEdge / max(extent.width, extent.height))
+        let scale = min(1.0, maxEdge / CGFloat(max(srcW, srcH)))
         // H.264 要求偶数宽高，一并按 2 对齐（JPEG 回退时也无害）
-        let width = max(2, Int((extent.width * scale).rounded()) / 2 * 2)
-        let height = max(2, Int((extent.height * scale).rounded()) / 2 * 2)
+        let width = max(2, Int((CGFloat(srcW) * scale).rounded()) / 2 * 2)
+        let height = max(2, Int((CGFloat(srcH) * scale).rounded()) / 2 * 2)
         guard width > 1, height > 1 else { return }
 
         let stamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
@@ -220,7 +227,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
             }
         }
 
-        sendJPEG(source, width: width, height: height, rotation: rotation, timestampNs: timestampNs)
+        sendJPEG(imageBuffer, width: width, height: height, rotation: rotation, timestampNs: timestampNs)
     }
 
     /// 帧率上限：太密的帧直接丢掉（返回 false = 这帧不发）
@@ -260,8 +267,34 @@ final class SampleHandler: RPBroadcastSampleHandler {
         })
     }
 
-    /// 把源画面按目标尺寸渲染成 BGRA 像素缓冲（硬编输入；也是 JPEG 回退的缩放步骤）
-    private func makeScaledBuffer(_ source: CVImageBuffer, width: Int, height: Int) -> CVPixelBuffer? {
+    /// 把源画面缩到目标尺寸（硬编输入；也是 JPEG 回退的缩放步骤）
+    ///
+    /// 走 VideoToolbox 的 VTPixelTransferSession：纯像素搬运 + 硬件缩放，
+    /// 一帧几毫秒；失败才退回老的 CIImage 软渲染（慢，但至少能出画面）。
+    private func makeScaledBuffer(_ source: CVPixelBuffer, width: Int, height: Int) -> CVPixelBuffer? {
+        guard let buffer = makeTargetBuffer(width: width, height: height) else { return nil }
+
+        transferLock.lock()
+        if transferSession == nil {
+            var session: VTPixelTransferSession?
+            if VTPixelTransferSessionCreate(allocator: kCFAllocatorDefault,
+                                            pixelTransferSessionOut: &session) != noErr {
+                session = nil
+            }
+            transferSession = session
+        }
+        let session = transferSession
+        transferLock.unlock()
+
+        if let session,
+           VTPixelTransferSessionTransferImage(session, from: source, to: buffer) == noErr {
+            return buffer
+        }
+        // 硬缩放不可用：退回 CIImage 软渲染
+        return makeScaledBufferCI(source, width: width, height: height)
+    }
+
+    private func makeTargetBuffer(width: Int, height: Int) -> CVPixelBuffer? {
         var buffer: CVPixelBuffer?
         let attrs: [CFString: Any] = [
             kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
@@ -274,6 +307,12 @@ final class SampleHandler: RPBroadcastSampleHandler {
                                   attrs as CFDictionary,
                                   &buffer) == kCVReturnSuccess,
               let buffer else { return nil }
+        return buffer
+    }
+
+    /// 老的软件缩放（JPEG 回退 / VT 搬运失败时兜底）
+    private func makeScaledBufferCI(_ source: CVPixelBuffer, width: Int, height: Int) -> CVPixelBuffer? {
+        guard let buffer = makeTargetBuffer(width: width, height: height) else { return nil }
 
         let image = CIImage(cvPixelBuffer: source)
         guard image.extent.width > 1 else { return nil }
@@ -287,11 +326,12 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     /// JPEG 回退路径（跟 1.78 一样，只是多了一层帧率上限）
-    private func sendJPEG(_ source: CIImage,
+    private func sendJPEG(_ imageBuffer: CVPixelBuffer,
                           width: Int,
                           height: Int,
                           rotation: Int,
                           timestampNs: Int64) {
+        let source = CIImage(cvPixelBuffer: imageBuffer)
         let extent = source.extent
         guard extent.width > 1, extent.height > 1 else { return }
         let scale = CGFloat(width) / extent.width
@@ -353,6 +393,17 @@ final class SampleHandler: RPBroadcastSampleHandler {
         connection = nil
         lock.unlock()
         conn?.cancel()
+        invalidateTransferSession()
+    }
+
+    private func invalidateTransferSession() {
+        transferLock.lock()
+        let session = transferSession
+        transferSession = nil
+        transferLock.unlock()
+        if let session {
+            VTPixelTransferSessionInvalidate(session)
+        }
     }
 
     /// 主 App 主动停止共享时，通过 Darwin 通知让扩展自己收尾

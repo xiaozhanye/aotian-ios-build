@@ -715,6 +715,9 @@ final class MeetingModel: NSObject, ObservableObject {
     private var sharePub: LocalTrackPublication?
     private var sharePublishing = false
     private var shareWatch: Task<Void, Never>?
+    /// 上一次收尾的时间点：立刻再点共享时系统那边广播还没收干净，
+    /// 需要等一小会儿再弹面板（1.80 真机日志里「停掉马上再点」那一次 11 秒 0 帧就是这么来的）
+    private var lastShareEndAt: Date?
 
     func toggleScreenShare() {
         if broadcasting {
@@ -752,6 +755,21 @@ final class MeetingModel: NSObject, ObservableObject {
         if shareReceiver != nil || sharePub != nil || shareTrack != nil {
             DiagLog.log("share_restart", "发现上次残留，先收尾再重新开始")
             await teardownShare()
+        }
+
+        // 刚停掉又马上点开始：系统那边广播还在收尾（扩展进程没退干净），
+        // 这时候弹面板点了「开始直播」不会拉起扩展，表现就是「等了十几秒别人的画面还是黑的，
+        // 得退出来再点第二次才成功」。等它收干净再来（只在这个很近的窗口里等）。
+        if let endAt = lastShareEndAt {
+            let gap = Date().timeIntervalSince(endAt)
+            if gap < 6 {
+                let wait = 4.0 - gap
+                if wait > 0 {
+                    DiagLog.log("share_cooldown", String(format: "距上次收尾 %.1fs，等 %.1fs 再弹面板", gap, wait))
+                    shareStage = "上一次共享刚结束，正在准备…"
+                    try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+                }
+            }
         }
 
         shareMsg = nil
@@ -911,12 +929,21 @@ final class MeetingModel: NSObject, ObservableObject {
         defer { sharePublishing = false }
 
         do {
-            // 屏幕共享按「腾讯会议口径」限码：15 帧 / 2.2Mbps 上限。
-            // 屏幕内容是连续帧流，码率上限只是编码器目标值，不是带宽阀门；
-            // 不设上限时 LiveKit 会按 1080p 给到 3Mbps 上下，手机观众更容易卡。
-            let opts = VideoPublishOptions(
-                encoding: VideoEncoding(maxBitrate: 2_200_000, maxFps: 15)
-            )
+            // 屏幕共享按「腾讯会议口径」限码：20 帧 / 2.8Mbps 上限。
+            //
+            // 关键（1.81）：**关掉 simulcast**。
+            // 1.80 真机在媒体节点上留下的日志是：
+            //   WARN simulcast codec without mime type   track.cid 的 mime 是空的
+            //   INFO falling back to alternative video codec  video/ → video/VP8
+            // 也就是「声明了 2 层 simulcast 却没说清编码」，服务端只能退到 VP8，
+            // 结果安卓端只解出开头一秒画面就冻住（SDP/层协商对不上）。
+            // 屏幕内容本来也不需要分层（要的就是那一份原分辨率），单层最稳。
+            var opts = VideoPublishOptions()
+            opts.encoding = VideoEncoding(maxBitrate: 2_800_000, maxFps: 20)
+            opts.simulcast = false
+            // H.264：iOS 上走 VideoToolbox 硬编（VP8 是软编，一边解码一边软编最容易掉帧），
+            // 安卓/网页/电脑端也都支持，不会再出现「服务端不认识 mime 就退回 VP8」的情况。
+            opts.videoCodec = .h264
             let pub = try await room.localParticipant.publish(videoTrack: track, options: opts)
             guard pub.track != nil, !pub.sid.stringValue.isEmpty else {
                 NSLog("[AotianShare] 发布结果无效：track 缺失或 SID 为空")
@@ -986,6 +1013,7 @@ final class MeetingModel: NSObject, ObservableObject {
             nil,
             true
         )
+        lastShareEndAt = Date()
     }
 
     /// 用户主动放弃等待：把可能还挂着的广播和共享状态收干净
