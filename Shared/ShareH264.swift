@@ -340,7 +340,6 @@ final class ShareH264Decoder {
             session,
             sampleBuffer: sampleBuffer,
             flags: [],
-            frameOptions: [:] as CFDictionary,
             frameRefcon: nil,
             infoFlagsOut: &decodeInfoFlags
         )
