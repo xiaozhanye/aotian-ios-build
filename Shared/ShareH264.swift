@@ -128,7 +128,7 @@ final class ShareH264Encoder {
             height: Int32(h),
             codecType: kCMVideoCodecType_H264,
             encoderSpecification: [
-                kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: true,
+                "EnableHardwareAcceleratedVideoEncoder": true,
             ] as CFDictionary,
             imageBufferAttributes: nil,
             compressedDataAllocator: nil,
@@ -325,6 +325,7 @@ final class ShareH264Decoder {
         let status = VTDecompressionSessionDecodeFrame(session,
                                                        sampleBuffer: sampleBuffer,
                                                        flags: [],
+                                                       frameOptions: [:],
                                                        frameRefcon: nil,
                                                        infoFlagsOut: nil) { [weak self] status, _, imageBuffer, _, _ in
             guard status == noErr, let imageBuffer else { return }
