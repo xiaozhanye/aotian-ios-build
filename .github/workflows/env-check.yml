@@ -1,0 +1,27 @@
+name: Env Check
+
+on:
+  workflow_dispatch:
+
+jobs:
+  env:
+    runs-on: macos-latest
+    steps:
+      - name: Xcode 列表
+        run: |
+          ls -d /Applications/Xcode*.app
+          xcodebuild -version
+      - name: 可用 SDK
+        run: |
+          xcodebuild -showsdks | sed -n '1,40p'
+      - name: ScreenCaptureKit（iOS）是否存在
+        run: |
+          for X in /Applications/Xcode*.app; do
+            SDK="$X/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs"
+            echo "== $X"
+            ls "$SDK" 2>/dev/null || true
+            F=$(ls -d "$SDK"/iPhoneOS*.sdk 2>/dev/null | tail -1)
+            if [ -n "$F" ]; then
+              ls "$F/System/Library/Frameworks" | grep -i -E "ScreenCaptureKit|ReplayKit" || true
+            fi
+          done

@@ -1,0 +1,6 @@
+sideloadlydaemon.log
+*.log
+.DS_Store
+build/
+DerivedData/
+build[0-9]*/
