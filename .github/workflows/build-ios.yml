@@ -15,7 +15,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15-intel
+    runs-on: macos-26-intel
 
     steps:
       - name: 拉取代码
@@ -87,7 +87,7 @@ jobs:
   testflight:
     needs: build
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.upload_testflight }}
-    runs-on: macos-15-intel
+    runs-on: macos-26-intel
 
     steps:
       - name: 拉取代码
