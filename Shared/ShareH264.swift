@@ -441,8 +441,11 @@ final class ShareH264Decoder {
                                                   formatDescription: created,
                                                   // 1.83：显式要求硬解。不指定时系统可能挑软解，
                                                   // 主 App 一进后台就只剩 3~4fps，然后彻底不出画面。
+                                                  // 注意：kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder
+                                                  // 常量是 iOS 17 才导出的，这里直接用它的字面值，
+                                                  // 老系统上 VideoToolbox 会忽略不认识的键，行为跟不指定一致。
                                                   decoderSpecification: [
-                                                      kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder as String: true,
+                                                      "EnableHardwareAcceleratedVideoDecoder": true,
                                                   ] as CFDictionary,
                                                   imageBufferAttributes: attributes as CFDictionary,
                                                   outputCallback: &callbackRecord,
