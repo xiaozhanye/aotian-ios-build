@@ -880,7 +880,7 @@ final class MeetingModel: NSObject, ObservableObject {
         }
 
         shareWait = true
-        shareStage = "请在系统面板里选「宝付会议」，再点「开始直播」"
+        shareStage = "点屏幕上出现的「开始共享」按钮 → 选「宝付会议」→「开始直播」"
 
         // 面板必须在前台弹；用户点了共享又立刻回桌面的话，系统会静默不显示，
         // 表现就是「点了没反应 / 白屏」，这里直接中止并给一句人话。
@@ -892,20 +892,15 @@ final class MeetingModel: NSObject, ObservableObject {
         }
         // 1.82：换掉 LiveKit 自带的面板（不挂窗口，第一次常弹不出来，等于要点两次）
         SharePicker.present()
-        DiagLog.log("share_panel", "系统广播面板已弹出")
 
         // ④ 等第一帧：扩展连上并真的送帧过来才算通
-        let deadline = Date().addingTimeInterval(45)
-        var waited: Double = 0
-        var poked = 0
+        //
+        // 1.84：这里**不再**程序化补点面板。1.83 的自动补点会把用户正在选的
+        // 「应用选择」面板顶掉，等于怎么点都起不来（真机反馈：「变成应用选择以后更不行了」）。
+        // 现在改成面板完全由用户点，我们只负责等。
+        let deadline = Date().addingTimeInterval(60)
         while shareWait, Date() < deadline, receiver.frames == 0 {
             try? await Task.sleep(nanoseconds: 250_000_000)
-            waited += 0.25
-            // 1.83：8 秒、16 秒还没动静就再点一次面板（第一次那一下常被系统吞）
-            if receiver.frames == 0, waited > 8 * Double(poked + 1), poked < 2 {
-                poked += 1
-                SharePicker.repoke()
-            }
         }
         guard shareWait else { return }
 
@@ -916,6 +911,8 @@ final class MeetingModel: NSObject, ObservableObject {
             return
         }
         DiagLog.log("share_first_frame", "帧数 \(receiver.frames)")
+        // 扩展已连上、画面在来了：把「开始共享」按钮撤掉，别再挡会中界面
+        SharePicker.dismiss()
 
         // ⑤ 发布屏幕轨道
         shareStage = "已收到画面，正在发布…"
