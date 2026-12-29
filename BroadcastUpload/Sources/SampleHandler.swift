@@ -54,6 +54,17 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var h264Failures = 0
     private var h264Disabled = false
 
+    // MARK: - 统计（1.82）
+    //
+    // 卡顿时到底是「系统没喂帧」「编码/发送跟不上」还是「发过去了主 App 没进 WebRTC」，
+    // 光看主 App 收到的帧数分不清。这里在扩展里数清楚，每 5 秒通过控制帧报给主 App。
+    private var statsTimer: DispatchSourceTimer?
+    private var statRecv = 0        // processSampleBuffer 收到多少帧
+    private var statBusy = 0        // 上一帧还在处理，直接丢掉的帧数
+    private var statSent = 0        // 真正写进 TCP 的帧数
+    private var statEncFail = 0     // 硬编失败次数
+    private var statWindowStart = Date()
+
     override init() {
         super.init()
         observeStopNotification()
@@ -87,19 +98,29 @@ final class SampleHandler: RPBroadcastSampleHandler {
         h264Disabled = false
 
         NSLog("[AotianShare] 系统广播已开始，准备连接主 App")
+        startStats()
         connect()
     }
 
     override func broadcastFinished() {
         NSLog("[AotianShare] 系统广播已结束")
+        stopStats()
         encoder.invalidate()
         markStopped()
     }
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
         guard sampleBufferType == .video else { return }
+        lock.lock()
+        statRecv += 1
+        lock.unlock()
         // 上一帧还在编码/发送就丢掉这帧，避免扩展里堆积内存被系统杀掉
-        guard beginEncoding() else { return }
+        guard beginEncoding() else {
+            lock.lock()
+            statBusy += 1
+            lock.unlock()
+            return
+        }
         workQueue.async { [weak self] in
             guard let self else { return }
             defer { self.endEncoding() }
@@ -219,6 +240,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 return
             } catch {
                 h264Failures += 1
+                lock.lock()
+                statEncFail += 1
+                lock.unlock()
                 NSLog("[AotianShare] H.264 编码失败（第 %d 次）：%@", h264Failures, "\(error)")
                 if h264Failures >= 3 {
                     h264Disabled = true
@@ -261,6 +285,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
                                            payloadSize: frame.payload.count)
         var data = header.encode()
         data.append(frame.payload)
+        lock.lock()
+        statSent += 1
+        lock.unlock()
         conn.send(content: data, completion: .contentProcessed { error in
             if let error {
                 NSLog("[AotianShare] 发帧失败：%@", error.localizedDescription)
@@ -359,9 +386,80 @@ final class SampleHandler: RPBroadcastSampleHandler {
         var data = header.encode()
         data.append(jpeg)
 
+        lock.lock()
+        statSent += 1
+        lock.unlock()
         conn.send(content: data, completion: .contentProcessed { error in
             if let error {
                 NSLog("[AotianShare] 发帧失败：%@", error.localizedDescription)
+            }
+        })
+    }
+
+    // MARK: - 统计上报（1.82）
+
+    private func startStats() {
+        statsTimer?.cancel()
+        lock.lock()
+        statRecv = 0
+        statBusy = 0
+        statSent = 0
+        statEncFail = 0
+        statWindowStart = Date()
+        lock.unlock()
+
+        let t = DispatchSource.makeTimerSource(queue: workQueue)
+        t.schedule(deadline: .now() + 5, repeating: 5)
+        t.setEventHandler { [weak self] in self?.reportStats() }
+        t.resume()
+        statsTimer = t
+    }
+
+    private func stopStats() {
+        statsTimer?.cancel()
+        statsTimer = nil
+    }
+
+    /// 每 5 秒把「系统喂了多少帧 / 发出多少帧 / 忙丢多少」写成一条控制帧发给主 App
+    private func reportStats() {
+        lock.lock()
+        let recv = statRecv
+        let busy = statBusy
+        let sent = statSent
+        let fail = statEncFail
+        let span = max(0.001, Date().timeIntervalSince(statWindowStart))
+        statRecv = 0
+        statBusy = 0
+        statSent = 0
+        statEncFail = 0
+        statWindowStart = Date()
+        let ready = isReady
+        let jpeg = h264Disabled
+        lock.unlock()
+
+        let text = String(format: "%.1fs 喂%d帧 发%d帧 忙丢%d 编码失败%d %@%@",
+                          span, recv, sent, busy, fail,
+                          ready ? "已连上" : "未连上",
+                          jpeg ? " JPEG回退" : "")
+        NSLog("[AotianShare] 扩展统计：%@", text)
+
+        lock.lock()
+        let conn = connection
+        lock.unlock()
+        guard let conn, ready else { return }
+        let payload = Data(text.utf8)
+        let header = ShareWire.FrameHeader(codec: ShareWire.codecStats,
+                                           keyframe: false,
+                                           width: 1,
+                                           height: 1,
+                                           rotation: 0,
+                                           timestampNs: 0,
+                                           payloadSize: payload.count)
+        var data = header.encode()
+        data.append(payload)
+        conn.send(content: data, completion: .contentProcessed { error in
+            if let error {
+                NSLog("[AotianShare] 发统计帧失败：%@", error.localizedDescription)
             }
         })
     }
@@ -385,6 +483,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     // MARK: - 结束广播
 
     private func markStopped() {
+        stopStats()
         lock.lock()
         isStopped = true
         isReady = false

@@ -156,6 +156,13 @@ final class ShareReceiver {
             buffer.removeFirst(header.payloadSize)
             pendingHeader = nil
 
+            if header.codec == ShareWire.codecStats {
+                // 扩展发来的统计帧（纯文本），不是画面：直接记进诊断日志
+                if let text = String(data: payload, encoding: .utf8) {
+                    DiagLog.log("ext_stats", text)
+                }
+                continue
+            }
             if header.codec == ShareWire.codecH264 {
                 h264Rotation = header.rotation
                 h264.decode(payload, keyframe: header.keyframe, timestampNs: header.timestampNs)

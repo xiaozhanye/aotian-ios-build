@@ -41,6 +41,10 @@ enum ShareWire {
     /// codec 字段取值
     static let codecJPEG = 0
     static let codecH264 = 1
+    /// 控制帧（1.82 起）：payload 是一行纯文本统计，不是画面。
+    /// 扩展每 5 秒发一条，主 App 直接写进诊断日志，用来分清
+    /// 「系统没喂帧」「编码/发送跟不上」「收到了但没进 WebRTC」这三种完全不同的卡顿。
+    static let codecStats = 3
 
     /// 看字节流开头是哪个版本，返回该版本的头长度；够不够 4 字节都没法判断时返回 nil
     static func peekHeaderSize(_ data: Data) -> Int? {

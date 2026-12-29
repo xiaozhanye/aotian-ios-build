@@ -715,6 +715,10 @@ final class MeetingModel: NSObject, ObservableObject {
     private var sharePub: LocalTrackPublication?
     private var sharePublishing = false
     private var shareWatch: Task<Void, Never>?
+    /// 帧探针：数「真正进了 WebRTC 编码器」的帧，和收到的帧数对比定位卡顿位置
+    private let shareTap = ShareTap()
+    /// 自动重建轨道（自愈）的次数，一次共享最多 3 次，避免死循环
+    private var shareRepubs = 0
     /// 上一次收尾的时间点：立刻再点共享时系统那边广播还没收干净，
     /// 需要等一小会儿再弹面板（1.80 真机日志里「停掉马上再点」那一次 11 秒 0 帧就是这么来的）
     private var lastShareEndAt: Date?
@@ -799,6 +803,10 @@ final class MeetingModel: NSObject, ObservableObject {
         )
         shareTrack = track
         let capturer = track.capturer as? BufferCapturer
+        // 探针挂到本地轨道上：数「真正交给 WebRTC 编码器」的帧
+        shareTap.reset()
+        shareRepubs = 0
+        track.add(videoRenderer: shareTap)
 
         // ② 起回环 TCP 监听，把收到的帧喂进轨道
         let receiver = ShareReceiver()
@@ -873,7 +881,17 @@ final class MeetingModel: NSObject, ObservableObject {
 
         shareWait = true
         shareStage = "请在系统面板里选「宝付会议」，再点「开始直播」"
-        BroadcastManager.shared.requestActivation()
+
+        // 面板必须在前台弹；用户点了共享又立刻回桌面的话，系统会静默不显示，
+        // 表现就是「点了没反应 / 白屏」，这里直接中止并给一句人话。
+        guard UIApplication.shared.applicationState == .active else {
+            await teardownShare()
+            DiagLog.log("share_bg", "准备弹面板时已在后台，已中止")
+            shareMsg = "刚才切到后台了，请回到会议界面里再点「共享屏幕」"
+            return
+        }
+        // 1.82：换掉 LiveKit 自带的面板（不挂窗口，第一次常弹不出来，等于要点两次）
+        SharePicker.present()
         DiagLog.log("share_panel", "系统广播面板已弹出")
 
         // ④ 等第一帧：扩展连上并真的送帧过来才算通
@@ -938,9 +956,17 @@ final class MeetingModel: NSObject, ObservableObject {
             // 也就是「声明了 2 层 simulcast 却没说清编码」，服务端只能退到 VP8，
             // 结果安卓端只解出开头一秒画面就冻住（SDP/层协商对不上）。
             // 屏幕内容本来也不需要分层（要的就是那一份原分辨率），单层最稳。
+            // 关键（1.82）：**必须显式指定编码**。
+            // LiveKit Swift 的 addTrack 请求里那条 simulcastCodecs 用的是
+            // `videoPublishOptions.preferredCodec`，不给就是空串；服务端看到空 mime 只能
+            // 打一条 `simulcast codec without mime type` 再 `falling back to alternative
+            // video codec: video/ → video/VP8`。1.81 真机日志（广州节点 07:54:53）依旧如此，
+            // 说明问题不在 simulcast 开关上。这里直接钉成 VP8：安卓/网页的订阅端本来就按
+            // VP8 解，服务端也不用再猜。
             let opts = VideoPublishOptions(
                 encoding: VideoEncoding(maxBitrate: 2_800_000, maxFps: 20),
-                simulcast: false
+                simulcast: false,
+                preferredCodec: .vp8
             )
             let pub = try await room.localParticipant.publish(videoTrack: track, options: opts)
             guard pub.track != nil, !pub.sid.stringValue.isEmpty else {
@@ -956,27 +982,61 @@ final class MeetingModel: NSObject, ObservableObject {
         }
     }
 
-    /// 共享中盯帧：超过 6 秒没有新帧就提示（主 App 被系统挂起时会出现）
+    /// 共享中盯帧（1.82）：既报诊断数字，也在「帧到了但进不了 WebRTC」时自动重建轨道。
+    ///
+    /// 1.81 真机留下的关键矛盾：iOS 这边 15 秒里解出 96 帧（有画面），
+    /// 安卓端却在 1~2 秒后定格——说明帧到了主 App，但没被 WebRTC 编出去。
+    /// 这里用 ShareTap 数「进编码器的帧」，和收到的帧一比就知道是不是这一段断的。
     private func startShareWatch(_ receiver: ShareReceiver) {
         shareWatch?.cancel()
         shareWatch = Task { [weak self] in
             var last = receiver.frames
             var stalled = 0
-            // 每 15 秒把实际帧率打到诊断日志：1.80 真机只有 6fps（软渲染缩放的锅），
-            // 1.81 换成硬缩放后要靠这个数字确认真的上去了（目标 15~20fps）
-            var fpsBaseFrames = receiver.frames
+            var prevRx = receiver.frames
+            var prevTap = 0
+            var fpsRxBase = receiver.frames
+            var fpsTapBase = 0
             var fpsBaseAt = Date()
+            var blindChecks = 0
+
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
                 guard let self else { return }
+
                 let now = receiver.frames
+                let tap = self.shareTap.count
+                let rxDelta = now - prevRx
+                let tapDelta = tap - prevTap
+                prevRx = now
+                prevTap = tap
+
+                // 每 15 秒把两个速率都打出来：外面那个是「收到多少」，里面那个是「编出去多少」
                 let span = Date().timeIntervalSince(fpsBaseAt)
                 if span >= 15 {
-                    let fps = Double(now - fpsBaseFrames) / span
-                    DiagLog.log("share_fps", String(format: "%.1ffps (%d 帧/%.1fs)", fps, now - fpsBaseFrames, span))
-                    fpsBaseFrames = now
+                    DiagLog.log("share_fps", String(format: "收到 %.1ffps（%.1fs 共 %d 帧）", Double(now - fpsRxBase) / span, span, now - fpsRxBase))
+                    DiagLog.log("share_enc_fps", String(format: "进编码器 %.1ffps（%.1fs 共 %d 帧）", Double(tap - fpsTapBase) / span, span, tap - fpsTapBase))
+                    fpsRxBase = now
+                    fpsTapBase = tap
                     fpsBaseAt = Date()
                 }
+
+                // 连续两个 3 秒窗口「收到了帧，编码器一帧没进」→ 重建轨道自愈
+                if rxDelta > 2, tapDelta == 0 {
+                    blindChecks += 1
+                    DiagLog.log("share_blind", "3 秒收到 \(rxDelta) 帧、进编码器 0 帧")
+                    if blindChecks >= 2 {
+                        blindChecks = 0
+                        if self.broadcasting, self.shareRepubs < 3 {
+                            await self.selfHealShare()
+                            prevRx = receiver.frames
+                            prevTap = self.shareTap.count
+                        }
+                    }
+                } else if tapDelta > 0 {
+                    if blindChecks > 0 { DiagLog.log("share_blind_ok", "编码器恢复进帧") }
+                    blindChecks = 0
+                }
+
                 if now == last {
                     stalled += 1
                     if stalled == 2 {
@@ -992,10 +1052,48 @@ final class MeetingModel: NSObject, ObservableObject {
         }
     }
 
+    /// 帧到了却没进 WebRTC 编码器（LiveKit 的 VideoCapturer 会因为
+    /// 「上一帧还没处理完」一直丢新帧，一旦卡住不会自己恢复）：
+    /// 干脆换一条轨道重新发布，安卓/网页会重新订阅，画面立刻回来。
+    private func selfHealShare() async {
+        guard broadcasting, connected, let room, let receiver = shareReceiver, !sharePublishing else { return }
+        shareRepubs += 1
+        DiagLog.log("share_repub", "重建屏幕轨道（第 \(shareRepubs) 次）")
+
+        if let pub = sharePub {
+            try? await room.localParticipant.unpublish(publication: pub)
+        }
+        sharePub = nil
+        shareTrack = nil
+
+        let track = await LocalVideoTrack.createBufferTrack(
+            name: "screen",
+            source: .screenShareVideo,
+            options: BufferCaptureOptions(dimensions: .h1080_169, fps: 20),
+            reportStatistics: true
+        )
+        shareTrack = track
+        let capturer = track.capturer as? BufferCapturer
+        shareTap.reset()
+        track.add(videoRenderer: shareTap)
+        receiver.onFrame = { pixelBuffer, rotation in
+            capturer?.capture(pixelBuffer,
+                              timeStampNs: VideoCapturer.createTimeStampNs(),
+                              rotation: rotation)
+        }
+
+        if await publishShareTrack() {
+            DiagLog.log("share_repub_ok", "已重新发布 \(sharePub?.sid.stringValue ?? "-")")
+        } else {
+            DiagLog.log("share_repub_fail", "重新发布失败")
+        }
+    }
+
     /// 停止共享时收干净：先摘发布，再关帧通道，最后通知系统广播收尾
     private func teardownShare() async {
-        DiagLog.log("share_stop", "收尾：帧数 \(shareReceiver?.frames ?? 0)")
+        DiagLog.log("share_stop", "收尾：帧数 \(shareReceiver?.frames ?? 0)｜进编码器 \(shareTap.count)")
         ShareKeepAlive.shared.stop()
+        SharePicker.dismiss()
         // 共享结束恢复到普通模式（保留 AEC，回声更干净）
         if !stopped { configureAudioSession(mix: false) }
         shareWait = false

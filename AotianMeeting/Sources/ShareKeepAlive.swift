@@ -68,8 +68,13 @@ final class ShareKeepAlive {
         // 会话被别的 App 打断时系统不替我们恢复，这里续一下后台资格
         try? AVAudioSession.sharedInstance().setActive(true)
 
-        if beat % 12 == 0 {
-            DiagLog.log("keepalive_tick", "保活心跳 \(beat / 12) 分钟｜playing=\(p.isPlaying)")
+        if beat % 2 == 0 {
+            // 每 10 秒报一次「播放位置」：这个数字在涨才说明静音音频真的在出声渲染，
+            // 也就是主 App 真的拿到了后台执行权。停住/不涨 = 后台保活其实没生效。
+            DiagLog.log("keepalive_tick", String(format: "保活 %d 秒｜playing=%@｜播放位置 %.2f",
+                                                  beat * 5,
+                                                  p.isPlaying ? "1" : "0",
+                                                  p.currentTime))
         }
     }
 
