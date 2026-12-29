@@ -896,8 +896,16 @@ final class MeetingModel: NSObject, ObservableObject {
 
         // ④ 等第一帧：扩展连上并真的送帧过来才算通
         let deadline = Date().addingTimeInterval(45)
+        var waited: Double = 0
+        var poked = 0
         while shareWait, Date() < deadline, receiver.frames == 0 {
             try? await Task.sleep(nanoseconds: 250_000_000)
+            waited += 0.25
+            // 1.83：8 秒、16 秒还没动静就再点一次面板（第一次那一下常被系统吞）
+            if receiver.frames == 0, waited > 8 * Double(poked + 1), poked < 2 {
+                poked += 1
+                SharePicker.repoke()
+            }
         }
         guard shareWait else { return }
 
@@ -1015,6 +1023,9 @@ final class MeetingModel: NSObject, ObservableObject {
                 if span >= 15 {
                     DiagLog.log("share_fps", String(format: "收到 %.1ffps（%.1fs 共 %d 帧）", Double(now - fpsRxBase) / span, span, now - fpsRxBase))
                     DiagLog.log("share_enc_fps", String(format: "进编码器 %.1ffps（%.1fs 共 %d 帧）", Double(tap - fpsTapBase) / span, span, tap - fpsTapBase))
+                    // 1.83：把「字节 / 帧头 / 解出 / 解码出错 / 丢帧」一起报上来，
+                    // 这样卡住时到底是通道死了还是硬解死了，一眼能看出来。
+                    DiagLog.log("share_dec", receiver.statsText)
                     fpsRxBase = now
                     fpsTapBase = tap
                     fpsBaseAt = Date()
@@ -1040,12 +1051,20 @@ final class MeetingModel: NSObject, ObservableObject {
                 if now == last {
                     stalled += 1
                     if stalled == 2 {
-                        NSLog("[AotianShare] 6 秒没有新帧，可能主 App 被系统挂起")
-                        self.shareStage = "画面停住了：系统可能把会议 App 挂起了，回前台一下就能恢复"
+                        // 1.83：分清两种「停住」——
+                        //   字节还在来 = 解不出来（由 ShareReceiver 的看门狗重置解码器 + 要关键帧）
+                        //   字节也停了 = 主 App 被系统挂起/扩展被系统收了
+                        let flowing = receiver.isFlowing
+                        DiagLog.log("share_stall", "6 秒没有新帧｜字节在来=\(flowing ? 1 : 0)｜\(receiver.statsText)")
+                        self.shareStage = flowing
+                            ? "画面卡了一下，正在自动恢复…"
+                            : "画面停住了：系统可能把会议 App 挂起了，回前台一下就能恢复"
                     }
                 } else {
                     stalled = 0
-                    if self.shareStage.hasPrefix("画面停住了") { self.shareStage = "" }
+                    if self.shareStage.hasPrefix("画面停住了") || self.shareStage.hasPrefix("画面卡了一下") {
+                        self.shareStage = ""
+                    }
                     last = now
                 }
             }

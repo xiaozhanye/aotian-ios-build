@@ -67,10 +67,13 @@ final class ShareH264Encoder {
     }
 
     /// 送一帧进去硬编；回调里拿 Frame 自己发出去
+    ///
+    /// - Parameter forceKey: 主 App 有救急请求（解码会话卡死）时传 true，立刻出一个 IDR
     func encode(_ pixelBuffer: CVPixelBuffer,
                 presentationTime: CMTime,
                 timestampNs: Int64,
-                rotation: Int) throws {
+                rotation: Int,
+                forceKey: Bool = false) throws {
         let w = CVPixelBufferGetWidth(pixelBuffer)
         let h = CVPixelBufferGetHeight(pixelBuffer)
         guard w > 1, h > 1 else { throw EncodeError.encodeFailed(kVTParameterErr) }
@@ -85,9 +88,9 @@ final class ShareH264Encoder {
 
         // 每 2 秒强制一个 IDR：中途加入的接收端才不用等太久
         let keyInterval = max(1, fps * 2)
-        let forceKey = frameIndex % keyInterval == 0
+        let forceKeyByInterval = frameIndex % keyInterval == 0
         frameIndex += 1
-        let frameProperties: CFDictionary? = forceKey
+        let frameProperties: CFDictionary? = (forceKey || forceKeyByInterval)
             ? [kVTEncodeFrameOptionKey_ForceKeyFrame as String: true] as CFDictionary
             : nil
 
@@ -244,8 +247,17 @@ private func aotianH264DecodeOutput(decompressionOutputRefCon: UnsafeMutableRawP
                                     imageBuffer: CVImageBuffer?,
                                     presentationTimeStamp: CMTime,
                                     duration: CMTime) {
-    guard status == noErr, let imageBuffer, let refCon = decompressionOutputRefCon else { return }
+    guard let refCon = decompressionOutputRefCon else { return }
     let decoder = Unmanaged<ShareH264Decoder>.fromOpaque(refCon).takeUnretainedValue()
+    guard status == noErr, let imageBuffer else {
+        decoder.noteOutput(dropped: true)
+        return
+    }
+    if infoFlags.contains(.frameDropped) {
+        decoder.noteOutput(dropped: true)
+        return
+    }
+    decoder.noteOutput(dropped: false)
     decoder.onFrame?(imageBuffer)
 }
 
@@ -258,6 +270,37 @@ final class ShareH264Decoder {
     private var formatDesc: CMVideoFormatDescription?
     private var sps = Data()
     private var pps = Data()
+
+    // 诊断计数（1.83）：分清「解码器压根没被调用」「调用了一直报错」「调用了但被丢帧」
+    private let counterLock = NSLock()
+    private var outputCount = 0
+    private var errorCount = 0
+    private var dropCount = 0
+
+    var outputs: Int {
+        counterLock.lock(); defer { counterLock.unlock() }
+        return outputCount
+    }
+
+    var errors: Int {
+        counterLock.lock(); defer { counterLock.unlock() }
+        return errorCount
+    }
+
+    var drops: Int {
+        counterLock.lock(); defer { counterLock.unlock() }
+        return dropCount
+    }
+
+    func noteOutput(dropped: Bool) {
+        counterLock.lock(); defer { counterLock.unlock() }
+        if dropped { dropCount += 1 } else { outputCount += 1 }
+    }
+
+    func noteError() {
+        counterLock.lock(); defer { counterLock.unlock() }
+        errorCount += 1
+    }
 
     func invalidate() {
         if let session {
@@ -339,11 +382,14 @@ final class ShareH264Decoder {
         let status = VTDecompressionSessionDecodeFrame(
             session,
             sampleBuffer: sampleBuffer,
-            flags: [],
+            // 异步出帧：主 App 在后台被系统压 CPU 时，同步解码会把整条接收队列堵死，
+            // 表现出来就是「收到几帧之后彻底不动」。
+            flags: [._EnableAsynchronousDecompression],
             frameRefcon: nil,
             infoFlagsOut: &decodeInfoFlags
         )
         if status != noErr {
+            noteError()
             NSLog("[AotianShare] H.264 解码失败：%d", status)
         }
     }
@@ -393,7 +439,11 @@ final class ShareH264Decoder {
         var sessionOut: VTDecompressionSession?
         let status = VTDecompressionSessionCreate(allocator: kCFAllocatorDefault,
                                                   formatDescription: created,
-                                                  decoderSpecification: nil,
+                                                  // 1.83：显式要求硬解。不指定时系统可能挑软解，
+                                                  // 主 App 一进后台就只剩 3~4fps，然后彻底不出画面。
+                                                  decoderSpecification: [
+                                                      kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder as String: true,
+                                                  ] as CFDictionary,
                                                   imageBufferAttributes: attributes as CFDictionary,
                                                   outputCallback: &callbackRecord,
                                                   decompressionSessionOut: &sessionOut)
@@ -401,6 +451,8 @@ final class ShareH264Decoder {
             NSLog("[AotianShare] 建硬解会话失败：%d", status)
             return
         }
+        // 直播场景：不许为了画面质量去攒帧（攒帧就是延迟和卡顿）
+        VTSessionSetProperty(sessionOut, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         formatDesc = created
         session = sessionOut
     }

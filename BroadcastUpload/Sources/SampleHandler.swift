@@ -63,7 +63,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var statBusy = 0        // 上一帧还在处理，直接丢掉的帧数
     private var statSent = 0        // 真正写进 TCP 的帧数
     private var statEncFail = 0     // 硬编失败次数
+    private var statKey = 0         // 其中关键帧（IDR）多少
     private var statWindowStart = Date()
+    /// 主 App 要求「马上补一个 IDR」的标志（1.83）
+    private var forceKeyOnce = false
 
     override init() {
         super.init()
@@ -87,6 +90,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         isEncoding = false
         retryCount = 0
         lastSentNs = 0
+        forceKeyOnce = false
         let old = connection
         connection = nil
         lock.unlock()
@@ -169,6 +173,23 @@ final class SampleHandler: RPBroadcastSampleHandler {
                 }
             }
             conn.start(queue: self.connectQueue)
+            // 1.83：连上之后同时监听主 App 的反向控制包（目前只有「补一个关键帧」）
+            self.receiveControl(on: conn)
+        }
+    }
+
+    /// 主 App 发来 4 字节 "AOTK" 就表示「解码器卡住了，赶紧补一个 IDR」
+    private func receiveControl(on conn: NWConnection) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 64) { [weak self] data, _, isComplete, error in
+            guard let self else { return }
+            if let data, !data.isEmpty {
+                self.lock.lock()
+                self.forceKeyOnce = true
+                self.lock.unlock()
+                NSLog("[AotianShare] 收到主 App 的关键帧请求（%d 字节）", data.count)
+            }
+            if isComplete || error != nil { return }
+            self.receiveControl(on: conn)
         }
     }
 
@@ -232,11 +253,16 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
         if !h264Disabled,
            let buffer = makeScaledBuffer(imageBuffer, width: width, height: height) {
+            lock.lock()
+            let wantKey = forceKeyOnce
+            forceKeyOnce = false
+            lock.unlock()
             do {
                 try encoder.encode(buffer,
                                    presentationTime: stamp,
                                    timestampNs: timestampNs,
-                                   rotation: rotation)
+                                   rotation: rotation,
+                                   forceKey: wantKey)
                 return
             } catch {
                 h264Failures += 1
@@ -287,6 +313,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         data.append(frame.payload)
         lock.lock()
         statSent += 1
+        if frame.isKeyframe { statKey += 1 }
         lock.unlock()
         conn.send(content: data, completion: .contentProcessed { error in
             if let error {
@@ -388,6 +415,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
         lock.lock()
         statSent += 1
+        statKey += 1
         lock.unlock()
         conn.send(content: data, completion: .contentProcessed { error in
             if let error {
@@ -405,6 +433,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
         statBusy = 0
         statSent = 0
         statEncFail = 0
+        statKey = 0
+        forceKeyOnce = false
         statWindowStart = Date()
         lock.unlock()
 
@@ -427,18 +457,20 @@ final class SampleHandler: RPBroadcastSampleHandler {
         let busy = statBusy
         let sent = statSent
         let fail = statEncFail
+        let key = statKey
         let span = max(0.001, Date().timeIntervalSince(statWindowStart))
         statRecv = 0
         statBusy = 0
         statSent = 0
         statEncFail = 0
+        statKey = 0
         statWindowStart = Date()
         let ready = isReady
         let jpeg = h264Disabled
         lock.unlock()
 
-        let text = String(format: "%.1fs 喂%d帧 发%d帧 忙丢%d 编码失败%d %@%@",
-                          span, recv, sent, busy, fail,
+        let text = String(format: "%.1fs 喂%d帧 发%d帧(关键帧%d) 忙丢%d 编码失败%d %@%@",
+                          span, recv, sent, key, busy, fail,
                           ready ? "已连上" : "未连上",
                           jpeg ? " JPEG回退" : "")
         NSLog("[AotianShare] 扩展统计：%@", text)

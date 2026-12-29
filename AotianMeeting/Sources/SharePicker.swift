@@ -9,11 +9,15 @@ import ReplayKit
 /// iOS 17 以后这种写法经常「点了没反应」：真机日志里 1.80/1.81 都出现过
 /// 「第一次点共享 → 45 秒 0 帧 → 再点一次才好」，就是这里被系统吞掉了。
 ///
-/// 这里改成：新建的面板**真的挂进当前窗口**、保持强引用到面板弹出之后，
-/// 并且等它上屏（layout 过一小会儿）再模拟点击，保证每次点都弹。
+/// 1.83 起改成「两条路都留着」：
+///   ① 面板真的挂进当前窗口、保持强引用，等它上屏后自动点一次（用户点一下共享就直接弹面板）；
+///   ② 这个面板本身**可见、可点**，就摆在屏幕下方中间，上面带一行说明文字。
+///      自动点被系统吞掉时（1.81/1.82 都出现过），用户照着文字点一下这个按钮就行，
+///      不用退出去再点一次共享。
 enum SharePicker {
 
     private static var picker: RPSystemBroadcastPickerView?
+    private static var tip: UILabel?
     private static var hostWindow: UIWindow?
 
     /// 扩展 bundle id 来自 Info.plist 的 RTCScreenSharingExtension（cn.gzyzwk.meeting.broadcast）
@@ -30,25 +34,44 @@ enum SharePicker {
             }
             dismiss()
 
-            let v = RPSystemBroadcastPickerView(frame: CGRect(x: 0, y: 0, width: 48, height: 48))
+            let size: CGFloat = 64
+            let v = RPSystemBroadcastPickerView(frame: CGRect(x: 0, y: 0, width: size, height: size))
             let ext = extensionID
             if !ext.isEmpty { v.preferredExtension = ext }
             v.showsMicrophoneButton = false
-            // 不能 isHidden / alpha = 0，系统会把它当成不可见，点了也不弹。
-            // 2% 透明放在左上角，肉眼看不见，但对系统是"可见且可点"。
-            v.alpha = 0.02
+            v.alpha = 0.92
             v.backgroundColor = .clear
-            // 程序化 sendActions 不需要 hit-test，关掉交互免得挡住左上角的界面按钮
-            v.isUserInteractionEnabled = false
+            // 允许用户自己点：自动点被系统吞掉时这是唯一的补救入口
+            v.isUserInteractionEnabled = true
+            v.center = CGPoint(x: window.bounds.midX, y: window.bounds.maxY - window.safeAreaInsets.bottom - 92)
             window.addSubview(v)
             window.bringSubviewToFront(v)
             picker = v
             hostWindow = window
 
+            let label = UILabel()
+            label.text = "没弹出面板？点下面这个按钮开始共享"
+            label.font = .systemFont(ofSize: 13, weight: .medium)
+            label.textColor = .white
+            label.backgroundColor = UIColor.black.withAlphaComponent(0.55)
+            label.textAlignment = .center
+            label.layer.cornerRadius = 8
+            label.layer.masksToBounds = true
+            label.numberOfLines = 1
+            label.sizeToFit()
+            var frame = label.frame
+            frame.size.width += 20
+            frame.size.height += 10
+            label.frame = frame
+            label.center = CGPoint(x: v.center.x, y: v.center.y - size / 2 - 22)
+            window.addSubview(label)
+            window.bringSubviewToFront(label)
+            tip = label
+
             // 立刻 sendActions 在第一次经常被吞：等一拍（约 0.35s）让它完成上屏再点。
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                 guard let button = v.subviews.compactMap({ $0 as? UIButton }).first else {
-                    DiagLog.log("share_panel_no_btn", "面板里找不到按钮")
+                    DiagLog.log("share_panel_no_btn", "面板里找不到按钮，等用户自己点")
                     return
                 }
                 button.sendActions(for: .touchUpInside)
@@ -57,11 +80,32 @@ enum SharePicker {
         }
     }
 
-    /// 面板点完 / 共享结束时把隐形控件摘掉，别留在窗口里
+    /// 面板点完 / 共享结束时把控件摘掉，别留在窗口里
     static func dismiss() {
         picker?.removeFromSuperview()
         picker = nil
+        tip?.removeFromSuperview()
+        tip = nil
         hostWindow = nil
+    }
+
+    /// 等了十几秒还没见到扩展连上：再点一次面板（1.83）
+    /// 1.81/1.82 的真机日志都是「第一次 45 秒 0 帧、第二次 6 秒就通」，
+    /// 说明第一次那一下点被系统吞了，这里补一次重试，用户不用退出去重来。
+    static func repoke() {
+        DispatchQueue.main.async {
+            guard let v = picker else {
+                DiagLog.log("share_panel_repoke_lost", "面板已经不在窗口上，重新弹")
+                present()
+                return
+            }
+            guard let button = v.subviews.compactMap({ $0 as? UIButton }).first else {
+                DiagLog.log("share_panel_repoke_nobtn", "面板里找不到按钮，等用户自己点")
+                return
+            }
+            button.sendActions(for: .touchUpInside)
+            DiagLog.log("share_panel_repoke", "再次模拟点击系统面板")
+        }
     }
 
     private static func activeWindow() -> UIWindow? {

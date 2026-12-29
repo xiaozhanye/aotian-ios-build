@@ -45,6 +45,11 @@ enum ShareWire {
     /// 扩展每 5 秒发一条，主 App 直接写进诊断日志，用来分清
     /// 「系统没喂帧」「编码/发送跟不上」「收到了但没进 WebRTC」这三种完全不同的卡顿。
     static let codecStats = 3
+    /// 关键帧请求（1.83 起，主 App → 扩展，**反向**）：正文是 "AOTK"。
+    /// 主 App 发现「字节一直在来、解码器却不出画面」（硬解会话被卡死），
+    /// 就发这个短包让扩展立刻强制一个 IDR，主 App 同时重建解码会话，
+    /// 把「永久冻住」变成「卡一下自己回来」。
+    static let keyRequestMagic = "AOTK"
 
     /// 看字节流开头是哪个版本，返回该版本的头长度；够不够 4 字节都没法判断时返回 nil
     static func peekHeaderSize(_ data: Data) -> Int? {

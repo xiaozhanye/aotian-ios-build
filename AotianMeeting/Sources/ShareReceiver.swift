@@ -30,11 +30,67 @@ final class ShareReceiver {
     /// 当前 H.264 帧的方向（解码回调在别的线程，用它带方向）
     private var h264Rotation = 0
 
+    // MARK: - 诊断计数（1.83）
+    //
+    // 1.82 真机留下的矛盾：扩展每 5 秒稳定发 ~89 帧（17.8fps），主 App 只解出 3.7fps，
+    // 再过 15 秒变成 0 帧、而扩展的统计帧还在源源不断到达。
+    // 这说明「TCP 没断、字节在来、解码器不出画面」。所以这里把三个数分开记：
+    //   bytes     收到的字节数      → 通道是否真的在动
+    //   headers   解析出多少帧头    → 分帧是否正常
+    //   frames    真正解出多少帧    → 解码器是否活着
+    private var rxBytes = 0
+    private var rxFrames = 0
+    private var lastByteAt: Date?
+    private var lastOutputAt: Date?
+    private var keyRequests = 0
+    private var lastKeyReqAt: Date?
+    private var watchdog: DispatchSourceTimer?
+
     /// 累计收到的帧数（跨队列安全读）
     var frames: Int {
         counterLock.lock()
         defer { counterLock.unlock() }
         return frameCount
+    }
+
+    /// 「字节还在来」——扩展还活着、TCP 还在送，问题出在主 App 这一侧
+    var isFlowing: Bool {
+        counterLock.lock()
+        defer { counterLock.unlock() }
+        guard let last = lastByteAt else { return false }
+        return Date().timeIntervalSince(last) < 2.0
+    }
+
+    /// 一行诊断：字节 / 帧头 / 解出 / 解码错误 / 丢帧
+    var statsText: String {
+        counterLock.lock()
+        let bytes = rxBytes
+        let heads = rxFrames
+        let out = frameCount
+        let reqs = keyRequests
+        counterLock.unlock()
+        return "收到 \(bytes / 1024)KB｜帧头 \(heads)｜解出 \(out)｜解码出错 \(h264.errors)｜丢帧 \(h264.drops)｜关键帧请求 \(reqs)"
+    }
+
+    /// 解码器卡死（字节在来、却久久不出画面）时，重置解码器并让扩展立刻补一个 IDR
+    private func recoverDecoder(reason: String) {
+        counterLock.lock()
+        let now = Date()
+        let tooSoon = lastKeyReqAt.map { now.timeIntervalSince($0) < 2.5 } ?? false
+        let capped = keyRequests >= 20
+        if !tooSoon, !capped {
+            lastKeyReqAt = now
+            keyRequests += 1
+        }
+        let doRequest = !tooSoon && !capped
+        let reqs = keyRequests
+        counterLock.unlock()
+        guard doRequest else { return }
+
+        h264.invalidate()
+        connection?.send(content: Data(ShareWire.keyRequestMagic.utf8), completion: .contentProcessed { _ in })
+        DiagLog.log("share_keyreq", "\(reason)（第 \(reqs) 次）已重置解码器并请求关键帧")
+        NSLog("[AotianShare] 解码器卡住：%@，已请求关键帧", reason)
     }
 
     /// 是否已经在收到帧
@@ -70,10 +126,13 @@ final class ShareReceiver {
         }
         listener.start(queue: queue)
         self.listener = listener
+        startWatchdog()
         NSLog("[AotianShare] 帧通道开始监听 127.0.0.1:%d", Int(ShareWire.port))
     }
 
     func stop() {
+        watchdog?.cancel()
+        watchdog = nil
         connection?.cancel()
         connection = nil
         listener?.cancel()
@@ -81,6 +140,29 @@ final class ShareReceiver {
         buffer.removeAll(keepingCapacity: false)
         pendingHeader = nil
         h264.invalidate()
+    }
+
+    private func startWatchdog() {
+        watchdog?.cancel()
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + 1, repeating: 1)
+        t.setEventHandler { [weak self] in self?.tickWatchdog() }
+        t.resume()
+        watchdog = t
+    }
+
+    /// 每秒看一眼：字节在来、却两秒以上没解出画面 —— 解码器卡死了。
+    private func tickWatchdog() {
+        guard connection != nil else { return }
+        counterLock.lock()
+        let heads = rxFrames
+        let lastByte = lastByteAt
+        let lastOut = lastOutputAt
+        counterLock.unlock()
+        guard heads > 0, let lastByte, Date().timeIntervalSince(lastByte) < 1.5 else { return }
+        let idle = lastOut.map { Date().timeIntervalSince($0) } ?? 99
+        guard idle > 2.0 else { return }
+        recoverDecoder(reason: String(format: "字节在来但 %.1fs 没解出画面", idle))
     }
 
     // MARK: - 连接
@@ -113,6 +195,10 @@ final class ShareReceiver {
         connection?.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self] data, _, isComplete, error in
             guard let self else { return }
             if let data, !data.isEmpty {
+                self.counterLock.lock()
+                self.rxBytes += data.count
+                self.lastByteAt = Date()
+                self.counterLock.unlock()
                 self.buffer.append(data)
                 self.drain()
             }
@@ -149,6 +235,9 @@ final class ShareReceiver {
                     buffer.removeAll(keepingCapacity: false)
                     return
                 }
+                counterLock.lock()
+                rxFrames += 1
+                counterLock.unlock()
                 pendingHeader = header
             }
             guard let header = pendingHeader, buffer.count >= header.payloadSize else { return }
@@ -175,6 +264,7 @@ final class ShareReceiver {
     private func emit(_ pixelBuffer: CVPixelBuffer, _ rotation: VideoRotation) {
         counterLock.lock()
         frameCount += 1
+        lastOutputAt = Date()
         counterLock.unlock()
         onFrame?(pixelBuffer, rotation)
     }
