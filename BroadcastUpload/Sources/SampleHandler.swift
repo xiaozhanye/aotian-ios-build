@@ -67,6 +67,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var statWindowStart = Date()
     /// 主 App 要求「马上补一个 IDR」的标志（1.83）
     private var forceKeyOnce = false
+    /// 上一次答应关键帧请求的时间（1.85：1 秒内只答应一次，避免每帧都变 IDR）
+    private var lastForceKeyAt: Date?
 
     override init() {
         super.init()
@@ -179,12 +181,21 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     /// 主 App 发来 4 字节 "AOTK" 就表示「解码器卡住了，赶紧补一个 IDR」
+    ///
+    /// 1.85：只有真的收到这 4 个字节才算——1.83/1.84 是「收到任何字节都算」，
+    /// 解码器那边一卡就会连着发请求，结果每一帧都被打成 IDR（真机日志里
+    /// 「发96帧(关键帧96)」），码率瞬间爆掉，主 App 那边反而更解不出来。
     private func receiveControl(on conn: NWConnection) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 64) { [weak self] data, _, isComplete, error in
             guard let self else { return }
-            if let data, !data.isEmpty {
+            if let data, !data.isEmpty, data.range(of: Data("AOTK".utf8)) != nil {
                 self.lock.lock()
-                self.forceKeyOnce = true
+                let now = Date()
+                let tooSoon = self.lastForceKeyAt.map { now.timeIntervalSince($0) < 1.0 } ?? false
+                if !tooSoon {
+                    self.lastForceKeyAt = now
+                    self.forceKeyOnce = true
+                }
                 self.lock.unlock()
                 NSLog("[AotianShare] 收到主 App 的关键帧请求（%d 字节）", data.count)
             }

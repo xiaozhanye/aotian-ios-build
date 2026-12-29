@@ -180,10 +180,12 @@ final class ShareH264Encoder {
                                           dataPointerOut: &pointer) == noErr,
               let pointer, totalLength > 0 else { return nil }
 
-        let notSync = (CMGetAttachment(sampleBuffer,
-                                      key: kCMSampleAttachmentKey_NotSync as CFString,
-                                      attachmentModeOut: nil) as? NSNumber)?.boolValue ?? false
-        let isKeyframe = !notSync
+        // 1.85：关键帧判定改成真的扫 NAL 类型（5 = IDR）。
+        // 之前只用 kCMSampleAttachmentKey_NotSync 附件判断，而 VideoToolbox 在
+        // 部分机型/系统上不给这个附件，于是「没附件就当成关键帧」，每一帧都被
+        // 标成关键帧，主 App 每帧都收到 SPS/PPS+IDR：码率瞬间爆掉、
+        // WebRTC 编码器一帧都推不出去（真机日志「发96帧(关键帧96)」正是这个）。
+        let isKeyframe = Self.containsIDR(pointer, length: totalLength)
 
         var payload = Data(capacity: totalLength + 128)
         if isKeyframe {
@@ -201,6 +203,21 @@ final class ShareH264Encoder {
                      height: height,
                      rotation: rotation,
                      timestampNs: timestampNs)
+    }
+
+    /// 扫 AVCC 里 4 字节长度前缀的 NAL，遇到 type 5（IDR）就算关键帧
+    private static func containsIDR(_ pointer: UnsafeMutablePointer<Int8>, length: Int) -> Bool {
+        let raw = UnsafeRawPointer(pointer).assumingMemoryBound(to: UInt8.self)
+        var offset = 0
+        while offset + 4 <= length {
+            let size = (Int(raw[offset]) << 24) | (Int(raw[offset + 1]) << 16)
+                | (Int(raw[offset + 2]) << 8) | Int(raw[offset + 3])
+            guard size > 0, offset + 4 + size <= length else { return false }
+            let nalType = raw[offset + 4] & 0x1F
+            if nalType == 5 { return true }
+            offset += 4 + size
+        }
+        return false
     }
 
     private static func parameterSets(_ format: CMFormatDescription) -> (Data, Data)? {

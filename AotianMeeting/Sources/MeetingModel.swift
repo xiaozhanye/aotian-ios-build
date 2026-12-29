@@ -714,6 +714,17 @@ final class MeetingModel: NSObject, ObservableObject {
     private var shareTrack: LocalVideoTrack?
     private var sharePub: LocalTrackPublication?
     private var sharePublishing = false
+    /// 1.85：正在启动共享（面板已弹、还没出画面）。
+    /// 没有这个闸门时，用户连点「共享屏幕」会同时跑起多份 startShare——
+    /// 1.84 真机日志里 09:57:21 那一刻 share_begin / share_listen_ok / share_panel
+    /// 各打了 3 次，就是三份流程同时在进行：三个 NWListener 都绑在 127.0.0.1:58923
+    /// （allowLocalEndpointReuse = true），扩展的字节被内核分给了三个 socket，
+    /// 每份都只拿到半截 H.264 流 → 谁都解不出帧，发布也失败。
+    private var shareStarting = false
+    /// 启动代次：每次真正开始/取消都 +1，老的那份跑到一半发现代次变了就自己退出
+    private var shareGen = 0
+    /// 最近一次发布失败的原始原因（带进 share_pub_fail 日志，别再只有一句“没能发布”）
+    private var sharePublishError = ""
     private var shareWatch: Task<Void, Never>?
     /// 帧探针：数「真正进了 WebRTC 编码器」的帧，和收到的帧数对比定位卡顿位置
     private let shareTap = ShareTap()
@@ -726,12 +737,22 @@ final class MeetingModel: NSObject, ObservableObject {
     func toggleScreenShare() {
         if broadcasting {
             stopShare()
+        } else if shareStarting {
+            // 1.85：启动过程中再点，**不再**当成“取消重来”。
+            // 以前这里会把正在等画面的那份作废、再起一份新的，连点三次就有三份
+            // 流程抢同一个端口，谁也收不全画面（1.84 真机日志的现场）。
+            // 现在直接忽略，等面板/画面自己走完；要取消就点系统面板的取消。
+            DiagLog.log("share_ignore_tap", "启动中又点了共享屏幕，已忽略（防止多份流程抢端口）")
         } else if shareWait {
             // 等待中再点一次 = 放弃等待并收尾
             shareWait = false
+            shareGen += 1
             Task { await cancelPendingShare() }
         } else {
-            Task { await startShare() }
+            shareStarting = true
+            shareGen += 1
+            let gen = shareGen
+            Task { await startShare(gen: gen) }
         }
     }
 
@@ -749,7 +770,10 @@ final class MeetingModel: NSObject, ObservableObject {
         return "包名 \(bundleId)｜扩展 \(extPath)｜帧通道 \(channel)｜系统 \(UIDevice.current.systemVersion)｜\(df.string(from: Date()))"
     }
 
-    private func startShare() async {
+    private func startShare(gen: Int) async {
+        defer {
+            if gen == shareGen { shareStarting = false }
+        }
         guard let room, connected else {
             shareMsg = "还没连上会议，先等会议连上再共享"
             return
@@ -772,6 +796,7 @@ final class MeetingModel: NSObject, ObservableObject {
                     DiagLog.log("share_cooldown", String(format: "距上次收尾 %.1fs，等 %.1fs 再弹面板", gap, wait))
                     shareStage = "上一次共享刚结束，正在准备…"
                     try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+                    guard gen == shareGen else { return }
                 }
             }
         }
@@ -893,45 +918,56 @@ final class MeetingModel: NSObject, ObservableObject {
         // 1.82：换掉 LiveKit 自带的面板（不挂窗口，第一次常弹不出来，等于要点两次）
         SharePicker.present()
 
-        // ④ 等第一帧：扩展连上并真的送帧过来才算通
+        // ④ 等第一帧 → 一拿到帧就发布（最长 90 秒）
         //
         // 1.84：这里**不再**程序化补点面板。1.83 的自动补点会把用户正在选的
         // 「应用选择」面板顶掉，等于怎么点都起不来（真机反馈：「变成应用选择以后更不行了」）。
-        // 现在改成面板完全由用户点，我们只负责等。
-        let deadline = Date().addingTimeInterval(60)
-        while shareWait, Date() < deadline, receiver.frames == 0 {
-            try? await Task.sleep(nanoseconds: 250_000_000)
-        }
-        guard shareWait else { return }
-
-        guard receiver.frames > 0 else {
-            await teardownShare()
-            DiagLog.log("share_noframe", "45s 内 0 帧，扩展没送帧")
-            shareMsg = "45 秒内没收到扩展的画面：可能你点了取消，或者系统没拉起扩展。\(shareDiag)"
-            return
-        }
-        DiagLog.log("share_first_frame", "帧数 \(receiver.frames)")
-        // 扩展已连上、画面在来了：把「开始共享」按钮撤掉，别再挡会中界面
-        SharePicker.dismiss()
-
-        // ⑤ 发布屏幕轨道
-        shareStage = "已收到画面，正在发布…"
+        // 1.85：把「等帧」和「发布」合成一个循环——只要帧来了就当场发布，发布失败
+        // 就隔一会儿重试（最多 6 次），不再像 1.84 那样等满 45 秒才试两次然后收摊。
+        let deadline = Date().addingTimeInterval(90)
         var published = false
-        for attempt in 1...2 {
-            NSLog("[AotianShare] 发布尝试 %d", attempt)
-            if await publishShareTrack() {
-                published = true
-                break
+        var publishTries = 0
+        var lastTry: Date = .distantPast
+        var loggedFirst = false
+        sharePublishError = ""
+        while shareWait, Date() < deadline, gen == shareGen {
+            if receiver.frames > 0 {
+                if !loggedFirst {
+                    loggedFirst = true
+                    DiagLog.log("share_first_frame", "帧数 \(receiver.frames)")
+                    // 扩展已连上、画面在来了：把「开始共享」按钮撤掉，别再挡会中界面
+                    SharePicker.dismiss()
+                }
+                if Date().timeIntervalSince(lastTry) > 1.5 {
+                    lastTry = Date()
+                    publishTries += 1
+                    shareStage = "已收到画面，正在发布…（第 \(publishTries) 次）"
+                    published = await publishShareTrack()
+                    if published { break }
+                    if publishTries >= 6 { break }
+                }
             }
-            if attempt == 1 { try? await Task.sleep(nanoseconds: 800_000_000) }
+            try? await Task.sleep(nanoseconds: 250_000_000)
         }
         shareWait = false
         shareStage = ""
 
+        guard gen == shareGen else {
+            // 中途被取消（用户点了停止/重新开始），这份流程直接退场，别动别人的现场
+            DiagLog.log("share_gen_abort", "启动流程被取消，已退出")
+            return
+        }
+
+        guard receiver.frames > 0 else {
+            await teardownShare()
+            DiagLog.log("share_noframe", "90s 内 0 帧，扩展没送帧")
+            shareMsg = "90 秒内没收到扩展的画面：可能你在系统面板里点了取消，或者系统没拉起扩展。\(shareDiag)"
+            return
+        }
         guard published else {
             await teardownShare()
-            DiagLog.log("share_pub_fail", "屏幕轨没能发布")
-            shareMsg = "屏幕轨道没能发布进会议，请重试（详见日志 [AotianShare]）。\(shareDiag)"
+            DiagLog.log("share_pub_fail", "发布 \(publishTries) 次都失败：\(sharePublishError)")
+            shareMsg = "屏幕轨道没能发布进会议（\(sharePublishError)），请重试"
             return
         }
 
@@ -975,6 +1011,7 @@ final class MeetingModel: NSObject, ObservableObject {
             )
             let pub = try await room.localParticipant.publish(videoTrack: track, options: opts)
             guard pub.track != nil, !pub.sid.stringValue.isEmpty else {
+                sharePublishError = "发布返回空 track 或空 SID"
                 NSLog("[AotianShare] 发布结果无效：track 缺失或 SID 为空")
                 return false
             }
@@ -982,6 +1019,8 @@ final class MeetingModel: NSObject, ObservableObject {
             NSLog("[AotianShare] 屏幕轨道已发布 sid=%@", pub.sid.stringValue)
             return true
         } catch {
+            sharePublishError = error.localizedDescription
+            DiagLog.log("share_pub_try", "发布抛错：\(error.localizedDescription)")
             NSLog("[AotianShare] 发布屏幕轨道抛错：%@", error.localizedDescription)
             return false
         }
